@@ -4,27 +4,34 @@ import pandas as pd
 import numpy as np
 import joblib
 import json
+import os
 
 
-# LOAD ENSEMBLE HEALTH MODEL V2
+# LOAD MODEL + FILE PATHS
 
-ensemble_models = joblib.load("diabetes_ensemble_health_v2.pkl")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+model_path = os.path.join(BASE_DIR, "diabetes_ensemble_health_v2.pkl")
+feature_path = os.path.join(BASE_DIR, "feature_names.json")
+threshold_path = os.path.join(BASE_DIR, "threshold.json")
+
+ensemble_models = joblib.load(model_path)
 xgb = ensemble_models['xgb']
 lgbm = ensemble_models['lgbm']
 
-with open("feature_names.json") as f:
+with open(feature_path) as f:
     features = json.load(f)
 
-with open("threshold.json") as f:
+with open(threshold_path) as f:
     threshold = json.load(f)["threshold"]
 
 
-# FASTAPI SETUP
+# FASTAPI INIT
 
 app = FastAPI(title="Diabetes Health Screening API")
 
 
-# INPUT DATA MODEL
+# INPUT MODEL
 
 class PatientData(BaseModel):
     Pregnancies: float
@@ -37,10 +44,11 @@ class PatientData(BaseModel):
     Age: float
 
 
-# FEATURE ENGINEERING FUNCTION
+# FEATURE ENGINEERING
 
-def engineer_features(patient_dict):
-    df = pd.DataFrame([patient_dict])
+def engineer_features(data):
+    df = pd.DataFrame([data])
+
     df['Glucose_BMI'] = df['Glucose'] * df['BMI']
     df['Age_BMI'] = df['Age'] * df['BMI']
     df['Glucose_Insulin'] = df['Glucose'] * df['Insulin']
@@ -51,53 +59,64 @@ def engineer_features(patient_dict):
     df['Insulin_Glucose_Ratio'] = df['Insulin'] / (df['Glucose'] + 1)
     df['Pregnancy_Age_Ratio'] = df['Pregnancies'] / (df['Age'] + 1)
     df['Glucose_BMI_Ratio'] = df['Glucose'] / (df['BMI'] + 1)
-    df = df[features]  
+
+    
+    df = df[features]
+
     return df
 
 
-# PREDICTION FUNCTION WITH CONFIDENCE
+# PREDICTION FUNCTION
 
-def predict_diabetes(patient_dict):
+def predict_diabetes(data):
     try:
-        df_features = engineer_features(patient_dict)
-        xgb_prob = xgb.predict_proba(df_features)[:,1]
-        lgbm_prob = lgbm.predict_proba(df_features)[:,1]
-        avg_prob = xgb_prob*0.55 + lgbm_prob*0.45  
+        df = engineer_features(data)
 
-        # Determine prediction
-        pred = int(avg_prob >= threshold)
+        # Model predictions
+        xgb_prob = xgb.predict_proba(df)[:, 1]
+        lgbm_prob = lgbm.predict_proba(df)[:, 1]
+
+        # Weighted ensemble
+        avg_prob = (xgb_prob * 0.55 + lgbm_prob * 0.45)
+
+        # ✅ FIX: Convert array → scalar
+        prob = float(avg_prob[0])
+
+        # Prediction
+        pred = int(prob >= threshold)
+
+        # Diagnosis
         diagnosis = "Diabetic" if pred == 1 else "Non-Diabetic"
-        risk_level = (
-            "High Risk" if avg_prob > 0.7 else
-            "Moderate Risk" if avg_prob >= threshold else
-            "Low Risk"
-        )
 
-        # Confidence score
-        if pred == 1:
-            confidence = float(avg_prob[0])  # probability of being diabetic
+        # Risk level
+        if prob > 0.7:
+            risk_level = "High Risk"
+        elif prob >= threshold:
+            risk_level = "Moderate Risk"
         else:
-            confidence = float(1 - avg_prob[0])  # probability of being non-diabetic
+            risk_level = "Low Risk"
+
+        # Confidence
+        confidence = prob if pred == 1 else (1 - prob)
 
         return {
             "prediction": pred,
-            "probability": float(avg_prob[0]),
-            "confidence": round(confidence, 3),
+            "probability": round(prob, 4),
+            "confidence": round(confidence, 4),
             "diagnosis": diagnosis,
             "risk_level": risk_level
         }
+
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 
-# API ENDPOINT
+# ROUTES
+
+@app.get("/")
+def home():
+    return {"message": "Diabetes Health Screening API running"}
 
 @app.post("/predict")
 def predict(patient: PatientData):
-    patient_dict = patient.dict()
-    result = predict_diabetes(patient_dict)
-    return result
-
-@app.get("/")
-def root():
-    return {"message": "Diabetes Health Screening API is running with confidence score"}
+    return predict_diabetes(patient.dict())
